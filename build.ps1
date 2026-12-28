@@ -27,7 +27,7 @@ New-Item -ItemType Directory -Force -Path $dist, "$dist\x86", "$dist\x64" | Out-
 $sources = Get-ChildItem (Join-Path $root 'src') -Filter *.cs | ForEach-Object FullName
 
 & $csc /nologo /codepage:65001 /target:winexe /platform:anycpu /optimize+ `
-    "/out:$dist\StockApp.exe" "/reference:$sqlite" `
+    "/out:$dist\StockApp.exe" "/win32icon:$root\src\app.ico" "/reference:$sqlite" `
     /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Data.dll `
     $sources
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -13,8 +13,23 @@ namespace StockApp
         public string Category;
         public long Stock;
         public long MinStock;
+        public long PriceCents;
 
         public bool IsLow { get { return Stock <= MinStock; } }
+    }
+
+    public class SaleLine
+    {
+        public long ProductId;
+        public long Qty;
+        public long PriceCents;
+        public string Name;
+    }
+
+    public class DaySummary
+    {
+        public long Count;
+        public long TotalCents;
     }
 
     public class Category
@@ -49,25 +64,62 @@ namespace StockApp
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
             _cs = "Data Source=" + path + ";Version=3;Pooling=False;";
             using (var c = Open())
+            {
+                using (var cmd = new SQLiteCommand(
+                    "CREATE TABLE IF NOT EXISTS products (" +
+                    "  id INTEGER PRIMARY KEY AUTOINCREMENT," +
+                    "  code TEXT NOT NULL COLLATE NOCASE UNIQUE," +
+                    "  name TEXT NOT NULL," +
+                    "  category TEXT NOT NULL DEFAULT ''," +
+                    "  stock INTEGER NOT NULL DEFAULT 0 CHECK (stock >= 0)," +
+                    "  min_stock INTEGER NOT NULL DEFAULT 0 CHECK (min_stock >= 0)," +
+                    "  price_cents INTEGER NOT NULL DEFAULT 0 CHECK (price_cents >= 0));" +
+                    "CREATE TABLE IF NOT EXISTS movements (" +
+                    "  id INTEGER PRIMARY KEY AUTOINCREMENT," +
+                    "  product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE," +
+                    "  date TEXT NOT NULL," +
+                    "  kind TEXT NOT NULL CHECK (kind IN ('IN','OUT'))," +
+                    "  qty INTEGER NOT NULL CHECK (qty > 0)," +
+                    "  note TEXT NOT NULL DEFAULT '');" +
+                    "CREATE TABLE IF NOT EXISTS categories (" +
+                    "  id INTEGER PRIMARY KEY AUTOINCREMENT," +
+                    "  name TEXT NOT NULL COLLATE NOCASE UNIQUE);" +
+                    "CREATE TABLE IF NOT EXISTS sales (" +
+                    "  id INTEGER PRIMARY KEY AUTOINCREMENT," +
+                    "  date TEXT NOT NULL," +
+                    "  total_cents INTEGER NOT NULL CHECK (total_cents >= 0));" +
+                    "CREATE TABLE IF NOT EXISTS sale_items (" +
+                    "  id INTEGER PRIMARY KEY AUTOINCREMENT," +
+                    "  sale_id INTEGER NOT NULL REFERENCES sales(id) ON DELETE CASCADE," +
+                    "  product_id INTEGER REFERENCES products(id) ON DELETE SET NULL," +
+                    "  product_name TEXT NOT NULL," +
+                    "  unit_price_cents INTEGER NOT NULL CHECK (unit_price_cents >= 0)," +
+                    "  qty INTEGER NOT NULL CHECK (qty > 0));" +
+                    "CREATE INDEX IF NOT EXISTS idx_sales_date ON sales(date);" +
+                    "CREATE INDEX IF NOT EXISTS idx_sale_items_sale_id ON sale_items(sale_id);" +
+                    "CREATE INDEX IF NOT EXISTS idx_sale_items_product_id ON sale_items(product_id);" +
+                    "INSERT OR IGNORE INTO categories (name) SELECT DISTINCT TRIM(category) FROM products WHERE TRIM(category) <> '';", c))
+                {
+                    cmd.ExecuteNonQuery();
+                }
+                EnsurePriceColumn(c);
+            }
+        }
+
+        private static void EnsurePriceColumn(SQLiteConnection c)
+        {
+            bool exists = false;
+            using (var cmd = new SQLiteCommand("PRAGMA table_info(products)", c))
+            using (var r = cmd.ExecuteReader())
+            {
+                while (r.Read())
+                {
+                    if (r.GetString(1) == "price_cents") { exists = true; break; }
+                }
+            }
+            if (exists) return;
             using (var cmd = new SQLiteCommand(
-                "CREATE TABLE IF NOT EXISTS products (" +
-                "  id INTEGER PRIMARY KEY AUTOINCREMENT," +
-                "  code TEXT NOT NULL COLLATE NOCASE UNIQUE," +
-                "  name TEXT NOT NULL," +
-                "  category TEXT NOT NULL DEFAULT ''," +
-                "  stock INTEGER NOT NULL DEFAULT 0 CHECK (stock >= 0)," +
-                "  min_stock INTEGER NOT NULL DEFAULT 0 CHECK (min_stock >= 0));" +
-                "CREATE TABLE IF NOT EXISTS movements (" +
-                "  id INTEGER PRIMARY KEY AUTOINCREMENT," +
-                "  product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE," +
-                "  date TEXT NOT NULL," +
-                "  kind TEXT NOT NULL CHECK (kind IN ('IN','OUT'))," +
-                "  qty INTEGER NOT NULL CHECK (qty > 0)," +
-                "  note TEXT NOT NULL DEFAULT '');" +
-                "CREATE TABLE IF NOT EXISTS categories (" +
-                "  id INTEGER PRIMARY KEY AUTOINCREMENT," +
-                "  name TEXT NOT NULL COLLATE NOCASE UNIQUE);" +
-                "INSERT OR IGNORE INTO categories (name) SELECT DISTINCT TRIM(category) FROM products WHERE TRIM(category) <> '';", c))
+                "ALTER TABLE products ADD COLUMN price_cents INTEGER NOT NULL DEFAULT 0 CHECK (price_cents >= 0);", c))
             {
                 cmd.ExecuteNonQuery();
             }
@@ -86,7 +138,7 @@ namespace StockApp
             var list = new List<Product>();
             using (var c = Open())
             using (var cmd = new SQLiteCommand(
-                "SELECT id, code, name, category, stock, min_stock FROM products " +
+                "SELECT id, code, name, category, stock, min_stock, price_cents FROM products " +
                 "WHERE @f = '' OR code LIKE @like OR name LIKE @like OR category LIKE @like " +
                 "ORDER BY name COLLATE NOCASE, code COLLATE NOCASE", c))
             {
@@ -104,7 +156,8 @@ namespace StockApp
                             Name = r.GetString(2),
                             Category = r.GetString(3),
                             Stock = r.GetInt64(4),
-                            MinStock = r.GetInt64(5)
+                            MinStock = r.GetInt64(5),
+                            PriceCents = r.GetInt64(6)
                         });
                     }
                 }
@@ -120,20 +173,22 @@ namespace StockApp
             if (p.Code.Length == 0) throw new InvalidOperationException("Ingresá un código.");
             if (p.Name.Length == 0) throw new InvalidOperationException("Ingresá un nombre.");
             if (p.MinStock < 0) throw new InvalidOperationException("El stock mínimo no puede ser negativo.");
+            if (p.PriceCents < 0) throw new InvalidOperationException("El precio no puede ser negativo.");
 
             try
             {
                 using (var c = Open())
                 {
                     string sql = p.Id == 0
-                        ? "INSERT INTO products (code, name, category, min_stock) VALUES (@code, @name, @category, @min); SELECT last_insert_rowid();"
-                        : "UPDATE products SET code = @code, name = @name, category = @category, min_stock = @min WHERE id = @id; SELECT @id;";
+                        ? "INSERT INTO products (code, name, category, min_stock, price_cents) VALUES (@code, @name, @category, @min, @price); SELECT last_insert_rowid();"
+                        : "UPDATE products SET code = @code, name = @name, category = @category, min_stock = @min, price_cents = @price WHERE id = @id; SELECT @id;";
                     using (var cmd = new SQLiteCommand(sql, c))
                     {
                         cmd.Parameters.AddWithValue("@code", p.Code);
                         cmd.Parameters.AddWithValue("@name", p.Name);
                         cmd.Parameters.AddWithValue("@category", p.Category);
                         cmd.Parameters.AddWithValue("@min", p.MinStock);
+                        cmd.Parameters.AddWithValue("@price", p.PriceCents);
                         cmd.Parameters.AddWithValue("@id", p.Id);
                         p.Id = (long)cmd.ExecuteScalar();
                     }
@@ -330,6 +385,130 @@ namespace StockApp
                 }
             }
             return list;
+        }
+
+        public long Sell(IList<SaleLine> lines)
+        {
+            if (lines == null || lines.Count == 0)
+                throw new InvalidOperationException("El carrito está vacío.");
+
+            var grouped = new List<SaleLine>();
+            foreach (var line in lines)
+            {
+                if (line == null) throw new InvalidOperationException("El carrito está vacío.");
+                if (line.Qty <= 0) throw new InvalidOperationException("La cantidad debe ser mayor a cero.");
+                if (line.PriceCents < 0) throw new InvalidOperationException("El precio no puede ser negativo.");
+                SaleLine found = null;
+                foreach (var g in grouped)
+                {
+                    if (g.ProductId == line.ProductId) { found = g; break; }
+                }
+                if (found != null)
+                {
+                    if (found.PriceCents != line.PriceCents)
+                        throw new InvalidOperationException("El carrito tiene precios distintos para un mismo producto.");
+                    found.Qty = checked(found.Qty + line.Qty);
+                }
+                else
+                {
+                    grouped.Add(new SaleLine { ProductId = line.ProductId, Qty = line.Qty, PriceCents = line.PriceCents });
+                }
+            }
+
+            using (var c = Open())
+            using (var tx = c.BeginTransaction())
+            {
+                string date = DateTime.Now.ToString("yyyy-MM-dd HH:mm");
+                long totalCents = 0;
+                var resolved = new List<SaleLine>();
+                foreach (var line in grouped)
+                {
+                    string name;
+                    long stock, price;
+                    using (var cmd = new SQLiteCommand("SELECT name, stock, price_cents FROM products WHERE id = @id", c, tx))
+                    {
+                        cmd.Parameters.AddWithValue("@id", line.ProductId);
+                        using (var r = cmd.ExecuteReader())
+                        {
+                            if (!r.Read()) throw new InvalidOperationException("Un producto del carrito ya no existe.");
+                            name = r.GetString(0);
+                            stock = r.GetInt64(1);
+                            price = r.GetInt64(2);
+                        }
+                    }
+                    if (stock < line.Qty)
+                        throw new InvalidOperationException("Stock insuficiente para " + name + " (disponible: " + stock + ").");
+                    if (price != line.PriceCents)
+                        throw new InvalidOperationException("El precio de " + name + " cambió. Actualizá el carrito.");
+                    totalCents = checked(totalCents + line.Qty * price);
+                    resolved.Add(new SaleLine { ProductId = line.ProductId, Qty = line.Qty, PriceCents = price, Name = name });
+                }
+
+                long saleId;
+                using (var cmd = new SQLiteCommand(
+                    "INSERT INTO sales (date, total_cents) VALUES (@date, @total); SELECT last_insert_rowid();", c, tx))
+                {
+                    cmd.Parameters.AddWithValue("@date", date);
+                    cmd.Parameters.AddWithValue("@total", totalCents);
+                    saleId = (long)cmd.ExecuteScalar();
+                }
+
+                string note = "Venta #" + saleId;
+                foreach (var line in resolved)
+                {
+                    using (var cmd = new SQLiteCommand(
+                        "INSERT INTO sale_items (sale_id, product_id, product_name, unit_price_cents, qty) " +
+                        "VALUES (@sale, @pid, @name, @price, @qty)", c, tx))
+                    {
+                        cmd.Parameters.AddWithValue("@sale", saleId);
+                        cmd.Parameters.AddWithValue("@pid", line.ProductId);
+                        cmd.Parameters.AddWithValue("@name", line.Name);
+                        cmd.Parameters.AddWithValue("@price", line.PriceCents);
+                        cmd.Parameters.AddWithValue("@qty", line.Qty);
+                        cmd.ExecuteNonQuery();
+                    }
+                    using (var cmd = new SQLiteCommand(
+                        "UPDATE products SET stock = stock - @qty WHERE id = @id AND stock >= @qty", c, tx))
+                    {
+                        cmd.Parameters.AddWithValue("@qty", line.Qty);
+                        cmd.Parameters.AddWithValue("@id", line.ProductId);
+                        if (cmd.ExecuteNonQuery() == 0)
+                            throw new InvalidOperationException("Stock insuficiente para " + line.Name + ".");
+                    }
+                    using (var cmd = new SQLiteCommand(
+                        "INSERT INTO movements (product_id, date, kind, qty, note) VALUES (@id, @date, 'OUT', @qty, @note)", c, tx))
+                    {
+                        cmd.Parameters.AddWithValue("@id", line.ProductId);
+                        cmd.Parameters.AddWithValue("@date", date);
+                        cmd.Parameters.AddWithValue("@qty", line.Qty);
+                        cmd.Parameters.AddWithValue("@note", note);
+                        cmd.ExecuteNonQuery();
+                    }
+                }
+                tx.Commit();
+                return saleId;
+            }
+        }
+
+        public DaySummary GetDaySummary(DateTime day)
+        {
+            var summary = new DaySummary();
+            using (var c = Open())
+            using (var cmd = new SQLiteCommand(
+                "SELECT COUNT(*), COALESCE(SUM(total_cents), 0) FROM sales WHERE date >= @from AND date <= @to", c))
+            {
+                cmd.Parameters.AddWithValue("@from", day.ToString("yyyy-MM-dd 00:00"));
+                cmd.Parameters.AddWithValue("@to", day.ToString("yyyy-MM-dd 23:59"));
+                using (var r = cmd.ExecuteReader())
+                {
+                    if (r.Read())
+                    {
+                        summary.Count = r.GetInt64(0);
+                        summary.TotalCents = r.GetInt64(1);
+                    }
+                }
+            }
+            return summary;
         }
     }
 }

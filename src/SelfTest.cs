@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Data.SQLite;
 using System.IO;
 
 namespace StockApp
@@ -97,6 +99,8 @@ namespace StockApp
                 db2.SaveProduct(new Product { Code = "B2", Name = "Azúcar", MinStock = 1 });
                 Check(db2.ListProducts("").Count == 1, "reabrir base conserva datos");
 
+                RunMigrationAndSalesChecks();
+
                 Console.WriteLine("SELFTEST OK");
                 return 0;
             }
@@ -109,6 +113,136 @@ namespace StockApp
             {
                 try { File.Delete(path); } catch { }
                 try { File.Delete(path + ".bak"); } catch { }
+            }
+        }
+
+        private static long Scalar(string path, string sql)
+        {
+            using (var c = new SQLiteConnection("Data Source=" + path + ";Version=3;Pooling=False;"))
+            {
+                c.Open();
+                using (var cmd = new SQLiteCommand(sql, c)) return (long)cmd.ExecuteScalar();
+            }
+        }
+
+        private static void RunMigrationAndSalesChecks()
+        {
+            string oldPath = Path.Combine(Path.GetTempPath(), "stockapp_selftest_old_" + Guid.NewGuid().ToString("N") + ".db");
+            string salePath = Path.Combine(Path.GetTempPath(), "stockapp_selftest_sale_" + Guid.NewGuid().ToString("N") + ".db");
+            try
+            {
+                using (var c = new SQLiteConnection("Data Source=" + oldPath + ";Version=3;Pooling=False;"))
+                {
+                    c.Open();
+                    using (var cmd = new SQLiteCommand(
+                        "CREATE TABLE products (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT NOT NULL COLLATE NOCASE UNIQUE, name TEXT NOT NULL, category TEXT NOT NULL DEFAULT '', stock INTEGER NOT NULL DEFAULT 0 CHECK (stock >= 0), min_stock INTEGER NOT NULL DEFAULT 0 CHECK (min_stock >= 0));" +
+                        "CREATE TABLE movements (id INTEGER PRIMARY KEY AUTOINCREMENT, product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE, date TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('IN','OUT')), qty INTEGER NOT NULL CHECK (qty > 0), note TEXT NOT NULL DEFAULT '');" +
+                        "CREATE TABLE categories (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL COLLATE NOCASE UNIQUE);" +
+                        "INSERT INTO products (code, name, stock) VALUES ('VIEJO', 'Producto viejo', 3);", c))
+                        cmd.ExecuteNonQuery();
+                }
+                var oldDb = new Db(oldPath);
+                var oldList = oldDb.ListProducts("");
+                Check(oldList.Count == 1 && oldList[0].PriceCents == 0, "migración agrega price_cents en 0");
+                oldList[0].PriceCents = 12345;
+                oldDb.SaveProduct(oldList[0]);
+                var reopened = new Db(oldPath);
+                Check(reopened.ListProducts("")[0].PriceCents == 12345, "precio persiste tras reabrir y migrar");
+
+                var sdb = new Db(salePath);
+                var pa = new Product { Code = "S1", Name = "Alfajor", PriceCents = 1500 };
+                var pb = new Product { Code = "S2", Name = "Agua", PriceCents = 900 };
+                sdb.SaveProduct(pa);
+                sdb.SaveProduct(pb);
+                sdb.Move(pa.Id, true, 10, "carga");
+                sdb.Move(pb.Id, true, 5, "carga");
+
+                bool negPrice = false;
+                try { sdb.SaveProduct(new Product { Code = "S3", Name = "Mal", PriceCents = -1 }); }
+                catch (InvalidOperationException) { negPrice = true; }
+                Check(negPrice, "precio negativo rechazado");
+
+                bool emptyCart = false;
+                try { sdb.Sell(new List<SaleLine>()); }
+                catch (InvalidOperationException) { emptyCart = true; }
+                Check(emptyCart, "carrito vacío rechazado");
+
+                bool zeroQty = false;
+                try { sdb.Sell(new List<SaleLine> { new SaleLine { ProductId = pa.Id, Qty = 0, PriceCents = 1500 } }); }
+                catch (InvalidOperationException) { zeroQty = true; }
+                Check(zeroQty, "cantidad <= 0 rechazada");
+
+                bool missing = false;
+                try { sdb.Sell(new List<SaleLine> { new SaleLine { ProductId = 999999, Qty = 1, PriceCents = 0 } }); }
+                catch (InvalidOperationException) { missing = true; }
+                Check(missing, "producto inexistente rechazado");
+
+                bool wrongPrice = false;
+                try { sdb.Sell(new List<SaleLine> { new SaleLine { ProductId = pa.Id, Qty = 1, PriceCents = 1600 } }); }
+                catch (InvalidOperationException) { wrongPrice = true; }
+                Check(wrongPrice, "precio distinto al de la base rechazado");
+
+                bool mixedPrices = false;
+                try
+                {
+                    sdb.Sell(new List<SaleLine>
+                    {
+                        new SaleLine { ProductId = pa.Id, Qty = 1, PriceCents = 1500 },
+                        new SaleLine { ProductId = pa.Id, Qty = 1, PriceCents = 1400 }
+                    });
+                }
+                catch (InvalidOperationException) { mixedPrices = true; }
+                Check(mixedPrices, "mismo producto con precios distintos rechazado");
+
+                long saleId = sdb.Sell(new List<SaleLine>
+                {
+                    new SaleLine { ProductId = pa.Id, Qty = 2, PriceCents = 1500 },
+                    new SaleLine { ProductId = pb.Id, Qty = 1, PriceCents = 900 }
+                });
+                Check(saleId > 0, "venta devuelve id");
+                Check(sdb.ListProducts("S1")[0].Stock == 8, "venta descuenta stock del primer ítem");
+                Check(sdb.ListProducts("S2")[0].Stock == 4, "venta descuenta stock del segundo ítem");
+                Check(Scalar(salePath, "SELECT COUNT(*) FROM sales") == 1, "1 venta registrada");
+                Check(Scalar(salePath, "SELECT COUNT(*) FROM sale_items WHERE sale_id = " + saleId) == 2, "2 ítems de venta registrados");
+                var ds = sdb.GetDaySummary(DateTime.Today);
+                Check(ds.Count == 1 && ds.TotalCents == 3900, "resumen del día correcto");
+                var other = sdb.GetDaySummary(DateTime.Today.AddDays(-1));
+                Check(other.Count == 0 && other.TotalCents == 0, "resumen de otro día en 0");
+                var allMovs = sdb.ListMovements(null, null, 100);
+                Check(allMovs.Count == 4, "venta registra 2 movimientos");
+                Check(!allMovs[0].IsIn && !allMovs[1].IsIn, "movimientos de venta son salidas");
+                Check(allMovs[0].Note == "Venta #" + saleId && allMovs[1].Note == "Venta #" + saleId, "movimientos con nota Venta #id");
+
+                bool soldOut = false;
+                try
+                {
+                    sdb.Sell(new List<SaleLine>
+                    {
+                        new SaleLine { ProductId = pa.Id, Qty = 1, PriceCents = 1500 },
+                        new SaleLine { ProductId = pb.Id, Qty = 100, PriceCents = 900 }
+                    });
+                }
+                catch (InvalidOperationException) { soldOut = true; }
+                Check(soldOut, "stock insuficiente rechazado");
+                Check(sdb.ListProducts("S1")[0].Stock == 8 && sdb.ListProducts("S2")[0].Stock == 4, "atomicidad: stock intacto");
+                Check(sdb.GetDaySummary(DateTime.Today).Count == 1 && sdb.GetDaySummary(DateTime.Today).TotalCents == 3900, "atomicidad: ventas intactas");
+                Check(sdb.ListMovements(null, null, 100).Count == 4, "atomicidad: movimientos intactos");
+
+                var pc = new Product { Code = "S3", Name = "Muestra", PriceCents = 0 };
+                sdb.SaveProduct(pc);
+                sdb.Move(pc.Id, true, 1, "carga");
+                long zeroSale = sdb.Sell(new List<SaleLine> { new SaleLine { ProductId = pc.Id, Qty = 1, PriceCents = 0 } });
+                Check(zeroSale > 0, "venta a $0 permitida");
+                Check(sdb.GetDaySummary(DateTime.Today).Count == 2 && sdb.GetDaySummary(DateTime.Today).TotalCents == 3900, "venta a $0 no cambia total");
+
+                sdb.DeleteProduct(pa.Id);
+                Check(Scalar(salePath, "SELECT COUNT(*) FROM sale_items WHERE product_id IS NULL") == 1, "borrar producto vendido deja product_id NULL");
+                Check(sdb.GetDaySummary(DateTime.Today).TotalCents == 3900, "borrar producto vendido conserva total");
+            }
+            finally
+            {
+                try { File.Delete(oldPath); } catch { }
+                try { File.Delete(salePath); } catch { }
             }
         }
     }

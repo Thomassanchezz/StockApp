@@ -10,6 +10,7 @@ namespace StockApp
         private readonly TextBox _code = new TextBox();
         private readonly TextBox _name = new TextBox();
         private readonly ComboBox _category = new ComboBox();
+        private readonly NumericUpDown _price = new NumericUpDown();
         private readonly NumericUpDown _minStock = new NumericUpDown();
         private readonly Product _existing;
 
@@ -30,18 +31,24 @@ namespace StockApp
             MaximizeBox = false;
             MinimizeBox = false;
             ShowInTaskbar = false;
-            ClientSize = new Size(390, 200);
+            ClientSize = new Size(390, 228);
 
             AddRow("Código:", _code, 12);
             AddRow("Nombre:", _name, 40);
             AddRow("Categoría:", _category, 68);
-            AddRow("Stock mínimo:", _minStock, 96);
+            AddRow("Precio:", _price, 96);
+            _price.Width = 100;
+            _price.DecimalPlaces = 2;
+            _price.Minimum = 0;
+            _price.Maximum = 9999999.99m;
+            _price.ThousandsSeparator = true;
+            AddRow("Stock mínimo:", _minStock, 124);
             _minStock.Width = 100;
             _minStock.Maximum = 1000000000;
             _minStock.ThousandsSeparator = true;
 
-            var ok = new Button { Text = "Guardar", Location = new Point(202, 160), Size = new Size(80, 25) };
-            var cancel = new Button { Text = "Cancelar", DialogResult = DialogResult.Cancel, Location = new Point(288, 160), Size = new Size(80, 25) };
+            var ok = new Button { Text = "Guardar", Location = new Point(202, 188), Size = new Size(80, 25) };
+            var cancel = new Button { Text = "Cancelar", DialogResult = DialogResult.Cancel, Location = new Point(288, 188), Size = new Size(80, 25) };
             AcceptButton = ok;
             CancelButton = cancel;
             Controls.Add(ok);
@@ -60,7 +67,8 @@ namespace StockApp
                     Name = name,
                     Category = _category.Text.Trim(),
                     Stock = _existing != null ? _existing.Stock : 0,
-                    MinStock = (long)_minStock.Value
+                    MinStock = (long)_minStock.Value,
+                    PriceCents = (long)Math.Round(_price.Value * 100m, MidpointRounding.AwayFromZero)
                 };
                 DialogResult = DialogResult.OK;
             };
@@ -70,6 +78,7 @@ namespace StockApp
                 _code.Text = existing.Code;
                 _name.Text = existing.Name;
                 _category.Text = existing.Category ?? "";
+                _price.Value = Math.Min(existing.PriceCents / 100m, _price.Maximum);
                 _minStock.Value = Math.Min(existing.MinStock, (long)_minStock.Maximum);
             }
         }
